@@ -1,36 +1,73 @@
-# Wake-pinger for the Render free-tier backend (audit B7).
+# Keepalive for the two free-tier services this demo runs on (audit B7).
 #
-# GitHub Actions' cron has 5–15 min real-world jitter; running every 10 min
-# widens the margin against Render's 15-min spin-down so two jittered fires
-# stay <15 min apart. cron-job.org or UptimeRobot is configured separately as
-# a 5-min backup. Both should be set to email the team on failure (audit G59).
+# 1. Supabase — a free project is PAUSED after ~7 days without activity, and a
+#    paused project's hostname stops resolving, so every sign-in fails. This is
+#    the job that matters. It reads the database directly, not through Render.
+#    Incident 2026-12-03: every run from 2026-11-03 failed with curl exit 28
+#    (timeout) because the only DB read went through Render's /readyz, and a
+#    cold Render boot takes longer than the old 30 s limit. No request reached
+#    Supabase for a month, and the project paused.
+# 2. Render — the free web service sleeps after 15 min idle. Waking it here
+#    keeps the next demo's first sign-in fast, but GitHub throttles this cron
+#    to a few runs a day, so it cannot keep Render warm on its own.
+#    cron-job.org or UptimeRobot is configured separately as a 5-min backup.
+#    Both should be set to email the team on failure (audit G59).
 
 name: Render keepalive
 
 on:
   schedule:
-    - cron: '*/10 * * * *'   # every 10 min
+    - cron: '*/10 * * * *'   # every 10 min (GitHub delivers far fewer)
   workflow_dispatch: {}
+
+permissions:
+  actions: write   # re-enable this workflow, see the last step
+  contents: read
 
 jobs:
   ping:
     runs-on: ubuntu-latest
-    timeout-minutes: 2
+    timeout-minutes: 6
     steps:
-      - name: Ping /readyz
+      - name: Read Supabase directly
+        env:
+          SUPABASE_URL: ${{ secrets.VITE_SUPABASE_URL }}
+          SUPABASE_ANON_KEY: ${{ secrets.VITE_SUPABASE_ANON_KEY }}
         run: |
           set -euo pipefail
-          # /readyz performs one real read against Supabase (unlike /healthz,
-          # which is deliberately I/O-free for the platform's own liveness
-          # probe — see server/index.ts:95-97). Pinging /readyz here means
-          # this cron both generates the DB activity that defers the
-          # Supabase free-tier auto-pause and actually goes red when the DB
-          # is unreachable, instead of staying green through an outage
-          # (audit A09-001). Do not point this back at /healthz.
+          # The same table /readyz reads. RLS hides the rows from the anon key,
+          # so the answer is `[]` — but it is a real query against Postgres,
+          # which is the activity that holds off the free-tier pause.
           code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 30 \
+            --retry 3 --retry-delay 10 --retry-all-errors \
+            -H "apikey: $SUPABASE_ANON_KEY" \
+            -H "Authorization: Bearer $SUPABASE_ANON_KEY" \
+            "$SUPABASE_URL/rest/v1/commission_config?select=id&limit=1")
+          if [ "$code" != "200" ]; then
+            echo "Supabase returned HTTP $code — check the project is not paused"
+            exit 1
+          fi
+          echo "Supabase ok"
+
+      - name: Wake Render via /readyz
+        run: |
+          set -euo pipefail
+          # /readyz does one real Supabase read (unlike /healthz, which is
+          # deliberately I/O-free — see server/index.ts). Do not point this back
+          # at /healthz. A cold boot can take over a minute, so allow 90 s per try.
+          code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 90 \
+            --retry 2 --retry-delay 15 --retry-all-errors \
             "https://uganda-dashboard-api.onrender.com/readyz")
           if [ "$code" != "200" ]; then
             echo "Render /readyz returned HTTP $code"
             exit 1
           fi
           echo "Render /readyz ok"
+
+      - name: Keep this schedule enabled
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        # GitHub turns off scheduled workflows in a public repo after 60 days
+        # with no commits. This repo can go quiet that long between demos.
+        run: gh api -X PUT "repos/${{ github.repository }}/actions/workflows/keepalive.yml/enable"
